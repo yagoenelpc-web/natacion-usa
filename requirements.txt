@@ -5,3 +5,5 @@ httpx>=0.27
 beautifulsoup4>=4.12
 python-multipart>=0.0.9
 tunas>=0.7
+# 1.46 (dic-2026) rompe la telemetría de FastAPI: get_logger() con otros argumentos.
+opentelemetry-api<1.46
