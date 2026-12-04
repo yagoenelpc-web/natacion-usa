@@ -1,4 +1,4 @@
-import { normalizeMeetUrl, parseIndex, parseEvent, parseCatalog, parseFeed, uniqueEvents, isLive, organization, todayUS, roundOf } from "./parser.js";
+import { normalizeMeetUrl, parseIndex, parseEvent, parseCatalog, parseFeed, uniqueEvents, isLive, organization, todayUS, roundOf, isDivingEvent, isDivingMeet } from "./parser.js";
 import { flagOf } from "./flags.js";
 import { buildIndex, matchTeam, initials, colorFor, norm, BRAND_PAGES, CONF_WORDS, SPONSOR_WORDS } from "./logos.js";
 
@@ -508,18 +508,27 @@ async function loadSwimmers() {
   return swimmers;
 }
 // Nada de natación máster (USMS / Masters): Yago no la quiere en la app.
-const isMasters = (name) => /\busms\b|\bmasters?\b(?! of)|máster/i.test(name || "");
+// Ojo: The Master's University (NAIA, California) y McMaster sí son universidades: sus duales se ven.
+const isMasters = (name) => {
+  const n = String(name || "");
+  if (/\busms\b|\bu\.?s\.? masters\b|\bmasters?\s+(swim|championships?|meet|invit|open|nationals?|team|club|sc[ym]?|lcm?)\b|máster/i.test(n)) return true;
+  if (/\bthe master'?s\b|\bmaster'?s (univ|college)|master'?s-ca|\bvs?\.?\s|\bversus\b|\bat\s/i.test(n)) return false;
+  return /\bmasters?\b(?! of)/i.test(n);
+};
 const isDual = (name) => /\bvs\.?\s|\bv\.\s|\bdual\b|tri[- ]?meet|quad[- ]?meet/i.test(name);
 async function loadArchive() {
   const d = await loadData("archivo");
   const today = todayUS();
   const latest = new Map();
   for (const m of d?.meets || []) {
-    const base = m.url.split("#")[0];
+    if (isDivingMeet(m.name)) continue;
+    // La misma web con y sin "www." (o http/https) es la misma competición.
+    const base = m.url.split("#")[0].replace(/^https?:\/\/(www\.)?/i, "").toLowerCase();
     const prev = latest.get(base);
     if (!prev || (m.start || "") > (prev.start || "")) latest.set(base, m);
   }
-  return [...latest.values()].filter((m) => !isMasters(m.name) && m.org !== "usms").map((m) => ({
+  const seenNm = new Set();
+  return [...latest.values()].filter((m) => !isMasters(m.name) && m.org !== "usms").filter((m) => { const k = meetKey(m.name) + "|" + (m.start || ""); if (seenNm.has(k)) return false; seenNm.add(k); return true; }).map((m) => ({
     id: m.url.split("#")[0],
     name: m.name,
     org: isDual(m.name) ? "dual" : m.org || organization(m.name),
@@ -546,7 +555,7 @@ let resIdx = null;
 async function loadResIndex() {
   if (resIdx) return resIdx;
   const d = await loadData("encuentros");
-  resIdx = { done: d?.done || {}, meets: d?.meets || [] };
+  resIdx = { done: d?.done || {}, meets: (d?.meets || []).filter((m) => !isDivingMeet(m.n)) };
   resIdx.byId = new Map(resIdx.meets.map((m) => [m.id, m]));
   return resIdx;
 }
@@ -564,7 +573,7 @@ async function loadStored(id) {
 async function loadMeetIndex(id) {
   if (isStored(id)) {
     const d = await loadStored(id);
-    const events = d.ev.map((e, i) => ({ number: e.no, name: e.ti, url: `${id}/${i}`, round: roundOf(e.ti), relay: !!e.r }));
+    const events = d.ev.map((e, i) => ({ number: e.no, name: e.ti, url: `${id}/${i}`, round: roundOf(e.ti), relay: !!e.r })).filter((e) => !isDivingEvent(e.name));
     const meet = { url: id + "/", id, name: d.n, start: d.d || null, end: d.e || d.d || null, lastEventUrl: null, sessions: [{ title: "Session", day: "", events }], status: "done", src: d.src, host: (d.u || [])[0] || "", stored: true, q: d.q || 0 };
     meet.org = isDual(d.n) || (d.u || []).length ? (/(champ|conference|league)/i.test(d.n) ? organization(d.n) : "dual") : organization(d.n);
     return meet;
@@ -635,10 +644,12 @@ async function loadSwimSwam() {
 }
 
 async function loadAllMeets() {
-  const [cat, ss, arch] = await Promise.all([loadSummaries(), loadSwimSwam().catch(() => []), loadArchive().catch(() => [])]);
-  const out = [...cat];
-  const names = new Set(cat.map((s) => s.name.toLowerCase().trim()));
-  const ids = new Set(cat.map((s) => s.id));
+  // Si el catálogo de swimmeetresults.tech no responde, la portada sigue con el archivo y SwimSwam.
+  const [cat, ss, arch] = await Promise.all([loadSummaries().catch(() => null), loadSwimSwam().catch(() => []), loadArchive().catch(() => [])]);
+  if (!cat && !arch.length && !ss.length) throw new Error("sin datos");
+  const out = [...(cat || [])];
+  const names = new Set(out.map((s) => s.name.toLowerCase().trim()));
+  const ids = new Set(out.map((s) => s.id));
   for (const s of [...ss, ...arch]) {
     const k = s.name.toLowerCase().trim();
     if (names.has(k) || ids.has(s.id)) continue;
@@ -647,7 +658,7 @@ async function loadAllMeets() {
     ids.add(s.id);
     out.push(s);
   }
-  return out.filter((s) => !isMasters(s.name) && s.org !== "usms");
+  return out.filter((s) => !isMasters(s.name) && !isDivingMeet(s.name) && s.org !== "usms");
 }
 
 function rememberTeams(ev) {
@@ -1092,7 +1103,7 @@ async function findStandings(meet, live) {
     try {
       const last = await loadEvent(meet.lastEventUrl, live);
       take(last);
-      if (last.scores.length) return { standings: last, teams: last.scores.map((s) => s.t) };
+      if (last.scores.length) return { standings: last, teams: [...new Set(last.scores.map((s) => s.t))] };
     } catch {}
   }
   // Busca hacia atrás, de 6 en 6, la última prueba con clasificación.
@@ -1101,7 +1112,8 @@ async function findStandings(meet, live) {
     const got = (await pool(evs.slice(i, i + 6), 6, (e) => loadEvent(e.url, live))).filter((ev) => ev && ev.results.length);
     got.forEach(take);
     const best = got.filter((ev) => ev.scores.length).sort((a, b) => (b.number ?? 0) - (a.number ?? 0))[0];
-    if (best) return { standings: best, teams: best.scores.map((s) => s.t) };
+    // Chicas y chicos puntúan por separado: cada equipo una sola vez.
+    if (best) return { standings: best, teams: [...new Set(best.scores.map((s) => s.t))] };
     if (got.length) break;
   }
   // Sin clasificación publicada: universidades vistas en las últimas pruebas.
@@ -1186,10 +1198,12 @@ async function meetView(id, tab = "pruebas", silent = false) {
       )
       .join("") || `<div class="card muted">${T("Todavía no hay pruebas publicadas.")}</div>`;
   } else if (tab === "clasificacion") {
+    // Chicas y chicos puntúan por separado (duales): una tabla para cada uno, en vez de mezclarlas.
+    const parts = standings && standings.scores.some((x) => x.g) ? [["W", T("Mujeres")], ["M", T("Hombres")]].map(([g, l]) => [l, standings.scores.filter((x) => x.g === g)]).filter((x) => x[1].length) : [["", standings?.scores || []]];
     body = standings
-      ? `${podium(standings.scores, id)}<p class="sub pad">${T("Tras la prueba {n}", { n: standings.number })}</p><div class="list">${standings.scores
+      ? `<p class="sub pad">${T("Tras la prueba {n}", { n: standings.number })}</p>${parts.map(([l, sc]) => `${l ? `<h3 class="sub pad"><b>${esc(l)}</b></h3>` : ""}${podium(sc, id)}<div class="list">${sc
           .map((s) => `<a class="srow" href="#/m/${enc(id)}/t/${enc(s.t)}"><span class="place p${s.p}">${s.p}</span>${crest(s.t, 36)}<span class="sname">${esc(teamDisp(s.t))}</span><span class="pts">${esc(s.pts)}<small> pts</small></span></a>`)
-          .join("")}</div>`
+          .join("")}</div>`).join("")}`
       : `<div class="card muted">${T("La clasificación aparecerá cuando haya pruebas puntuables terminadas.")}</div>`;
   } else {
     body = teams.length
@@ -1570,7 +1584,8 @@ async function uniView(name, tab = "") {
   <nav class="seg useg"><a href="#/uni/${enc(u.n)}" class="${tab ? "" : "on"}">🏊 ${T("Natación")}</a><a href="#/uni/${enc(u.n)}/info" class="${tab ? "on" : ""}">🏛️ ${T("Universidad")}</a></nav>`;
   if (tab === "info") return uniInfoView(u, hero);
   const [ranks, sw, calD, meets, season] = await Promise.all([loadRanks().catch(() => new Map()), loadSwimmers().catch(() => []), loadData("calendario"), loadArchiveRaw().catch(() => []), loadSeason().catch(() => null), loadResIndex().catch(() => null)]);
-  const games = calD?.cal?.[u.n] || [];
+  // Sin saltos: las competiciones solo de diving no salen en el calendario del equipo.
+  const games = (calD?.cal?.[u.n] || []).filter((g) => !isDivingMeet(g.o));
   const r = ranks.get(u);
   const team = sw.filter((x) => x.u === u);
   const fact = (label, value) => (value ? `<div class="fact"><small>${esc(label)}</small><b>${esc(value)}</b></div>` : "");
@@ -1866,9 +1881,11 @@ async function todaySection(live = []) {
   const bare = (u) => String(u || "").replace(/^https?:\/\/(www\.)?/i, "").replace(/\/(evt)?index\.htm.*$/i, "").toLowerCase();
   const liveIds = new Set(live.map((m) => bare(m.id)));
   const groups = new Map();
-  for (const [uni0, games] of Object.entries(calD?.cal || {})) for (const g of games) {
-    if (g.d !== today || isMasters(g.o)) continue;
+  for (const [uni0, games] of Object.entries(calD?.cal || {})) for (let g of games) {
+    if (g.d !== today || isMasters(g.o) || isDivingMeet(g.o)) continue;
     const uni = findUni(uni0)?.n || uni0;
+    // "#22 Connecticut College": el puesto en el ranking delante del rival no es parte del nombre.
+    g = { ...g, o: g.o.replace(/^\s*#\d+\s+/, "").replace(/\s*\((rescheduled|postponed)[^)]*\)/gi, "").trim() };
     const opp = findUni(g.o.replace(/\b(university|college)\b/gi, "").trim());
     const dual = opp && opp.n !== uni && !/invit|invite|classic|cup|champ|meet\b|open|relays|festival|showdown|challenge/i.test(g.o);
     const k = dual ? "vs:" + [uni, opp.n].sort().join("|") : meetKey(g.o);
@@ -1909,7 +1926,45 @@ async function todaySection(live = []) {
     o.href ||= x.href;
     groups.delete(k);
   }
-  const list = [...groups.values()].sort((a, b) => (!!b.href - !!a.href) || b.teams.size - a.teams.size || a.name.localeCompare(b.name));
+  // Cada universidad escribe el mismo invitational a su manera ("Jayden Szkirka Invite", "Szkirka Memorial
+  // Championships"…): los que comparten una palabra propia (o la sede) el mismo día son una sola competición.
+  const GEN = /^(inv|invitational|invite|winter|fall|spring|meet|memorial|championships?|cup|open|classic|state|univ|university|college|colleges|the|and|of|at|vs|en|host|mid|season|midseason|annual|saint|st|mount|new|north|south|east|west|northern|southern|eastern|western|central|day|session|final|finals|prelims|swim|swimming|women|men|womens|mens|team|teams|toyota|speedo|tyr|rescheduled|from|postponed|suny|cuny)$/;
+  const toks = (x) => new Set(`${x.name} ${x.host}`.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/'s\b/g, "").replace(/\bu\.?\s?s\.?\s+open\b/g, "usopen").split(/[^a-z]+/).filter((w) => w.length > 2 && !GEN.test(w)));
+  const multi = [...groups.entries()].filter(([k]) => !k.startsWith("vs:"));
+  for (let i = 0; i < multi.length; i++) {
+    const [ka, a] = multi[i];
+    if (!groups.has(ka)) continue;
+    const ta = toks(a);
+    for (let j = i + 1; j < multi.length; j++) {
+      const [kb, b] = multi[j];
+      if (!groups.has(kb) || ![...toks(b)].some((w) => ta.has(w))) continue;
+      for (const t of b.teams) a.teams.add(t);
+      a.host ||= b.host;
+      a.href ||= b.href;
+      // Nombre: mejor uno propio que una lista "A vs B vs C", y sin notas entre paréntesis o corchetes.
+      const score = (n) => (/\bvs\b/i.test(n) ? 100 : 0) + (/[([]/.test(n) ? 50 : 0) + (findUni(n)?.n === n ? 80 : 0) + Math.abs(n.length - 28) / 4;
+      if (score(b.name) < score(a.name)) a.name = b.name;
+      for (const w of toks(b)) ta.add(w);
+      groups.delete(kb);
+    }
+  }
+  // Misma sede el mismo día = misma competición (un dual dentro de un invitational, un triangular contado dos veces).
+  const atHost = new Map();
+  for (const [k, x] of [...groups].sort((a, b) => a[0].startsWith("vs:") - b[0].startsWith("vs:"))) {
+    if (!x.host) continue;
+    const h = findUni(x.host)?.n || x.host;
+    const o = atHost.get(h);
+    if (!o) { atHost.set(h, x); continue; }
+    for (const t of x.teams) o.teams.add(t);
+    o.href ||= x.href;
+    groups.delete(k);
+  }
+  for (const x of groups.values()) {
+    x.name = cleanMeet(x.name.replace(/\s*[([][^)\]]*[)\]]\s*/g, " ").replace(/\s+at\s+[A-Z][\w.' -]*$/, "").replace(/\s+/g, " "));
+    // Solo el rival ("SUNY-Delhi" en el calendario de Hartwick): se escribe como duelo.
+    if (x.host && x.name !== x.host && !/\bvs\b|invit|invite|classic|cup|champ|meet\b|open|relays|festival|showdown|challenge|cracker|winter|fall|memorial|trials?\b|gala/i.test(x.name)) x.name = `${x.host} vs ${x.name}`;
+  }
+  const list = [...groups.values()].filter((x) => !/^(championships?|invitational|invite|meet)$/i.test(x.name) || (x.name = `${x.name} · ${x.host || [...x.teams][0]}`)).sort((a, b) => (!!b.href - !!a.href) || b.teams.size - a.teams.size || a.name.localeCompare(b.name));
   if (!list.length) return "";
   const card = (x) => { const tm = [...x.teams]; const href = x.href || `#/uni/${enc(x.host || tm[0])}`; return `<a class="tcard2" href="${href}"><span class="tcrests">${tm.slice(0, 3).map((t) => crest(t, 26)).join("")}${tm.length > 3 ? `<em>+${tm.length - 3}</em>` : ""}</span><span class="tbody"><b>${esc(x.name)}</b><small>${x.href ? `<span class="tlive">● ${T("Resultados")}</span> · ` : ""}${x.host ? esc(T("en {u}", { u: x.host })) : `${tm.length} ${tm.length === 1 ? T("equipo") : T("equipos")}`}</small></span><span class="chev">›</span></a>`; };
   return `<details class="fold" open><summary><h2>${T("Hoy se compite")} <span class="count">${list.length}</span></h2></summary>${list.slice(0, 8).map(card).join("")}${list.length > 8 ? `<details class="more"><summary>${T("Ver las {n} de hoy", { n: list.length })}</summary>${list.slice(8).map(card).join("")}</details>` : ""}</details>`;
@@ -1926,7 +1981,7 @@ async function dualsSection() {
   const fav = favs();
   for (const [team, games] of Object.entries(d.cal))
     for (const g of games) {
-      if (!g.d || g.d < from || g.d > to || /invit|invite|classic|championship|intrasquad|scarlet|time trial|last chance|of \d+ teams/i.test(g.o + " " + (g.r || "")) || !findUni(g.o)) continue;
+      if (!g.d || g.d < from || g.d > to || isDivingMeet(g.o) || /invit|invite|classic|championship|intrasquad|scarlet|time trial|last chance|of \d+ teams/i.test(g.o + " " + (g.r || "")) || !findUni(g.o)) continue;
       const k = [g.d, ...[team, g.o].map((x) => (findUni(x)?.n || x).toLowerCase()).sort()].join("|");
       if (seen.has(k)) continue;
       seen.add(k);
@@ -2085,7 +2140,7 @@ async function swimmerView(i) {
   if (!x.img && bio?.img) x.img = bio.img;
   // Si su universidad compite ahora (o pronto), se muestra aquí: lo normal es que nade en esa competición.
   let nowHtml = "";
-  if (x.u) try { const calD = await loadData("calendario"); nowHtml = nowSection(x.u, calD?.cal?.[x.u.n] || [], arch, { g: x.g === "M" || x.g === "W" ? x.g : "", n: x.n.split(" ")[0] }); } catch {}
+  if (x.u) try { const calD = await loadData("calendario"); nowHtml = nowSection(x.u, (calD?.cal?.[x.u.n] || []).filter((g) => !isDivingMeet(g.o)), arch, { g: x.g === "M" || x.g === "W" ? x.g : "", n: x.n.split(" ")[0] }); } catch {}
   // Mejores marcas en tarjetas; lo secundario (bio, dónde compite, competiciones, enlaces) va plegado.
   const marks = Object.entries(x.b).sort((a, b) => evOrder(a[0]) - evOrder(b[0]));
   const strokeOf = (ev) => (ev.split(" ")[2] || "").toLowerCase();

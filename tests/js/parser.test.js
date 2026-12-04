@@ -23,7 +23,9 @@ test("parseIndex", () => {
   const fly = m.sessions[2].events[0];
   assert.deepEqual([fly.number, fly.name, fly.round, fly.url], [4, "Men 100 Fly Finals", "Finales", BASE + "260325F004.htm"]);
   assert.ok(m.sessions[0].events[1].relay);
-  assert.equal(uniqueEvents(m).length, 7);
+  // La prueba de saltos (diving) del índice no se cuenta: la app solo enseña natación.
+  assert.equal(uniqueEvents(m).length, 6);
+  assert.ok(!uniqueEvents(m).some((e) => /diving/i.test(e.name)));
   assert.ok(isLive(m, "2026-03-26") && !isLive(m, "2026-04-01"));
 });
 

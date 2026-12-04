@@ -3,7 +3,7 @@
 // - web/data/ncaa.json: puesto de cada universidad en los últimos campeonatos NCAA (chicos y chicas).
 // - web/data/nadadores.json: nadadores vistos en los resultados públicos de la temporada, con sus mejores marcas.
 import { readFile, writeFile } from "node:fs/promises";
-import { parseCatalog, parseIndex, uniqueEvents, parseEvent, parseFeed, normalizeMeetUrl, organization } from "../web/parser.js";
+import { parseCatalog, parseIndex, uniqueEvents, parseEvent, parseFeed, normalizeMeetUrl, organization, isDivingMeet } from "../web/parser.js";
 
 const UA = { "User-Agent": "Mozilla/5.0 (compatible; natacion-usa/0.6; app personal)" };
 const SOURCE = "https://swimmeetresults.tech/";
@@ -108,18 +108,30 @@ await pool(found, 6, async (c) => {
   if (!html) return;
   const meet = parseIndex(html, c.url);
   const evs = uniqueEvents(meet);
-  if (!evs.length || !meet.name) return;
+  if (!evs.length || !meet.name || isDivingMeet(meet.name)) return;
   const start = toISO(meet.start), end = toISO(meet.end) || start;
   if (start && Date.parse(end) < seasonStart) return;
   // Las webs HY-TEK de cada universidad se reutilizan: se guarda con su fecha para no pisar la anterior.
   const key = c.src === "hytek" ? `${normalizeMeetUrl(c.url)}#${start}` : normalizeMeetUrl(c.url);
   const prev = byUrl.get(key);
-  const m = { url: key, name: meet.name.trim(), start, end, events: evs.length, org: organization(meet.name), ...(c.article ? { article: c.article } : prev?.article ? { article: prev.article } : {}), ...(c.host ? { host: c.host } : {}), src: c.src, seen: isoDay(now) };
+  const m = { url: key, name: meet.name.trim().replace(/[\s\-–|:,]+$/, ""), start, end, events: evs.length, org: organization(meet.name), ...(c.article ? { article: c.article } : prev?.article ? { article: prev.article } : {}), ...(c.host ? { host: c.host } : {}), src: c.src, seen: isoDay(now) };
   if (!prev) added++;
   else updated++;
   byUrl.set(key, { ...prev, ...m });
 });
-const meets = [...byUrl.values()].filter((m) => !m.end || Date.parse(m.end) >= seasonStart - 400 * 864e5).sort((a, b) => (b.start || "").localeCompare(a.start || ""));
+// Sin repetidas: la misma web con y sin "www." (o http/https) y el mismo nombre el mismo día son una sola competición.
+// Se queda la que trae la sede (host) y, si no, la más reciente; fuera las de solo saltos (diving).
+const bare = (u) => u.split("#")[0].replace(/^https?:\/\/(www\.)?/i, "").toLowerCase();
+const nm = (m) => m.name.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+const uniq = new Map();
+for (const m of [...byUrl.values()].sort((a, b) => !!b.host - !!a.host || (b.seen || "").localeCompare(a.seen || "") || (b.start || "").localeCompare(a.start || ""))) {
+  if (isDivingMeet(m.name)) continue;
+  const ks = [bare(m.url) + "|" + m.start, nm(m) + "|" + m.start, bare(m.url) + "|" + nm(m)];
+  const o = ks.map((k) => uniq.get(k)).find(Boolean);
+  if (o) { if (!o.article && m.article) o.article = m.article; continue; }
+  for (const k of ks) uniq.set(k, m);
+}
+const meets = [...new Set(uniq.values())].filter((m) => !m.end || Date.parse(m.end) >= seasonStart - 400 * 864e5).sort((a, b) => (b.start || "").localeCompare(a.start || ""));
 await writeFile("web/data/archivo.json", JSON.stringify({ updated: isoDay(now), meets }));
 console.log("archivo:", meets.length, "nuevas:", added, "actualizadas:", updated);
 console.log(meets.slice(0, 25).map((m) => `${m.start} ${m.name} (${m.src})`).join("\n"));
