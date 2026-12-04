@@ -3,6 +3,7 @@
 'use strict';
 const D = window.COPA_DATA;
 const M = window.COPA_MEDIA || {escudos:{},fotos:{}};
+const INS = window.COPA_INS || null; // inscripciones oficiales RFEN
 const $ = s => document.querySelector(s);
 const app = $('#app');
 
@@ -32,16 +33,26 @@ function load(){
   let s={}; try{ s=JSON.parse(localStorage.getItem(KEY))||{}; }catch(e){}
   return Object.assign({g:'M', clubs:{M:OFFICIAL.M.slice(),F:OFFICIAL.F.slice()}, mine:'santaolaya', sw:{}, add:[], ev:{}, rel:{}, nextId:100000, man:{on:false,ev:{}}, legs:{}, obj:{}}, s, {g:'M', mine:MINE});
 }
+// Al llegar las inscripciones oficiales, la alineación manual y los relevos guardados con los nadadores de 2025 ya no valen
+if(INS&&!S.insV){ S.man={on:false,ev:{}}; S.legs={}; S.obj={}; S.insV=1; try{ localStorage.setItem(KEY, JSON.stringify(S)); }catch(e){} }
 function save(){ try{ localStorage.setItem(KEY, JSON.stringify(S)); }catch(e){} }
 
 const CLUB = Object.fromEntries(D.clubs.map(c=>[c.id,c]));
+let INSW=null;
+function insSwimmers(){ // nadadores inscritos (masculino) con sus marcas de inscripción
+  if(INSW) return INSW; INSW=[];
+  if(!INS) return INSW;
+  for(const x of INS.sw){ const t={}; for(const n in x.e){ const ev=PROGRAM.find(e=>e.n===+n); if(ev) t[ev.k]=x.e[n]; } INSW.push({id:x.id,n:x.n,y:null,g:'M',c:x.c,t,e:{},f:{},ins:x.e,res:!!x.r}); }
+  return INSW; }
 function swimmers(){
   // base + edits + added
   const out=[];
-  for(const b of D.swimmers.concat(S.add)){
+  const offi=INS?OFFICIAL.M:[];
+  const base=D.swimmers.filter(b=>!(INS&&b.g==='M'&&offi.includes(b.c))).concat(insSwimmers());
+  for(const b of base.concat(S.add)){
     const e=S.sw[b.id]||{};
     if(e.del) continue;
-    out.push({id:b.id,n:b.n,y:b.y,g:b.g,c:e.c||b.c,t:Object.assign({},b.t,e.t||{}),e:b.e||{},f:b.f||{},off:!!e.off,added:!!b.added,moved:!!e.c&&e.c!==b.c});
+    out.push({ins:b.ins,res:b.res,id:b.id,n:b.n,y:b.y,g:b.g,c:e.c||b.c,t:Object.assign({},b.t,e.t||{}),e:b.e||{},f:b.f||{},off:!!e.off,added:!!b.added,moved:!!e.c&&e.c!==b.c});
   }
   return out;
 }
@@ -59,9 +70,14 @@ function parseT(v){ v=String(v).trim().replace(',','.'); if(!v) return null; if(
 const REL2025 = {};
 for(const div of ['p1','dh']) for(const n in D.res2025[div]){ const ev=D.res2025[div][n]; if(ev.k[0]!=='R') continue;
   for(const r of ev.rows) if(r.t!=null) REL2025[ev.g+'|'+ev.k+'|'+r.c]=r.t; } // División de Honor tiene prioridad
-function relayTime(g,k,c){ if(c===MINE){ const q=soRelay(k); if(q&&q.use&&q.est!=null) return {t:q.est,ov:true,sum:true}; } const o=S.rel[g+'|'+k+'|'+c]; if(o!=null) return {t:o,ov:true}; const b=REL2025[g+'|'+k+'|'+c]; return b!=null?{t:b,ov:false}:null; }
+function relayTime(g,k,c){ if(c===MINE){ const q=soRelay(k); if(q&&q.use&&q.est!=null) return {t:q.est,ov:true,sum:true}; } const o=S.rel[g+'|'+k+'|'+c]; if(o!=null) return {t:o,ov:true}; if(INS&&g==='M'){ const ev=PROGRAM.find(e=>e.g==='M'&&e.k===k); const it=ev&&INS.rel[c+'|'+ev.n]; if(it) return {t:it,ov:false}; } const b=REL2025[g+'|'+k+'|'+c]; return b!=null?{t:b,ov:false}:null; }
 
 /* ---------- Alineación automática (respeta el reglamento) ---------- */
+function insLineup(c,evs){ // alineación oficial según la RFEN
+  const L={}, roster=new Set();
+  for(const s of swimmers().filter(x=>x.c===c&&x.ins)){ roster.add(s.id); if(s.off) continue;
+    for(const e of evs){ if(s.ins[e.n]==null) continue; const b=bestTime(s,e.k); (L[e.n]=L[e.n]||[]).push({s,e,t:b?b.t:s.ins[e.n],est:false,v:0}); } }
+  L._roster=roster; return L; }
 function buildLineup(g,fixed){
   const clubs=S.clubs[g];
   const evs=PROGRAM.filter(e=>e.g===g&&!e.relay);
@@ -74,7 +90,8 @@ function buildLineup(g,fixed){
   for(let iter=0;iter<2;iter++){
     lineup={};
     for(const c of clubs){
-      if(c===MINE&&S.man.on){ lineup[c]=manualLineup(evs); continue; }
+      if(c===MINE&&S.man.on&&!fixed){ lineup[c]=manualLineup(evs); continue; }
+      if(INS&&g==='M'&&!(c===MINE&&fixed)){ lineup[c]=insLineup(c,evs); continue; }
       const opts=[];
       for(const e of evs) for(const s of byClub[c]){ const b=bestTime(s,e.k); if(!b) continue;
         const faster=field[e.n].filter(x=>x.c!==c&&x.t<b.t).length; const pts=PTS_IND[faster]||0;
@@ -214,7 +231,7 @@ function vHome(){
   h+=`<h2>Cómo va la Copa sesión a sesión</h2><div class="card">${raceChart(g,R)}</div>`;
   h+=`<div class="grid2"><a class="tile" href="#/prob"><span style="font-size:26px">🎲</span><b>Probabilidades</b><span class="mut small">Mil Copas simuladas</span></a>
       <a class="tile" href="#/pruebas"><span style="font-size:26px">⏱️</span><b>Prueba a prueba</b><span class="mut small">Cambia tiempos y mira qué pasa</span></a></div>`;
-  h+=`<p class="note" style="margin-top:14px">La previsión usa los tiempos de cada nadador en la Copa de 2025 y elige automáticamente la mejor alineación de cada club cumpliendo el reglamento: 2 nadadores por club y prueba, 4 pruebas individuales por nadador (máximo 2 por sesión) y 14 nadadores por equipo. Puntos: 19-16-14-13-12…1 en individuales y 38-32-28-26-24-22-20-18 en relevos.</p>`;
+  h+=`${INS?'<p class="note" style="margin-top:14px"><b>Con las inscripciones oficiales de la RFEN ('+INS.fecha+').</b> Cada club nada con los nadadores, pruebas y marcas que ha inscrito.</p>':''}<p class="note" style="margin-top:14px">La previsión usa los tiempos de cada nadador en la Copa de 2025 y elige automáticamente la mejor alineación de cada club cumpliendo el reglamento: 2 nadadores por club y prueba, 4 pruebas individuales por nadador (máximo 2 por sesión) y 14 nadadores por equipo. Puntos: 19-16-14-13-12…1 en individuales y 38-32-28-26-24-22-20-18 en relevos.</p>`;
   return h;
 }
 function raceChart(g,R){
