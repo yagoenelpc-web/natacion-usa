@@ -11,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseIndex, uniqueEvents, parseEvent, normalizeMeetUrl } from "../web/parser.js";
+import { parseIndex, uniqueEvents, parseEvent, normalizeMeetUrl, isDivingEvent } from "../web/parser.js";
 
 const UA = { "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36" };
 const T0 = Date.now();
@@ -662,7 +662,7 @@ await pool(cand, 6, async (c) => {
   const entry = { id, n: meet.name.slice(0, 120), d: meet.start, e: meet.end, u: [c.uni].filter(Boolean), s: c.season || seasonOf(meet.start), src: c.url, ev: meet.events.length };
   meetsById.set(id, entry);
   newMeets.push({ entry, meet });
-  await writeFile(`web/data/m/${id.slice(2)}.json`, JSON.stringify({ n: entry.n, d: entry.d, e: entry.e, u: entry.u, src: c.url, ...(q > 0.2 ? { q: Math.round(q * 100) } : {}), ev: meet.events.map(compact) }));
+  await writeFile(`web/data/m/${id.slice(2)}.json`, JSON.stringify({ n: entry.n, d: entry.d, e: entry.e, u: entry.u, src: c.url, ...(q > 0.2 ? { q: Math.round(q * 100) } : {}), ev: meet.events.filter((e) => !isDivingEvent(e.title)).map(compact) }));
   ok++;
 });
 console.log("motivos sin resultados:", JSON.stringify(whyC));
@@ -774,6 +774,40 @@ await writeFile("web/data/nadadores.json", JSON.stringify({ ...sw, swimmers: lis
     }
   }
   console.log("competiciones unidas:", groups, "· piezas juntadas:", pieces);
+}
+// Limpieza (cada ejecución): fuera los saltos (diving), que no son natación y cuyas puntuaciones se confundían con
+// tiempos, y fuera las hojas de atletismo que algunas webs suben en la misma carpeta (vallas, "dash", obstáculos…).
+// Una competición que se queda sin pruebas de natación desaparece de la app (y no se vuelve a leer).
+{
+  const TRACK = /hurdles|steeplechase|\bdash\b|meter run\b|\bmile run\b|shot put|long jump|high jump|triple jump|pole vault|javelin|discus/i;
+  const BADNAME = /^(\d+-\w*|final ?results?|results?|meet|(?!ncaa|naia)[a-z]{1,4}|all events( with splits)?|(monday|tuesday|wednesday|thursday|friday|saturday|sunday)( (prelims?|finals?))?( results)?( with splits)?|(prelims?|finals?)( results)?|)$/i;
+  const fixed = { date: 0, end: 0, name: 0 };
+  let evOut = 0, gone = 0;
+  const kill = async (m) => {
+    meetsById.delete(m.id); gone++;
+    for (const [u, v] of Object.entries(done)) if (v === m.id) done[u] = 0;
+    await rm(`web/data/m/${m.id.slice(2)}.json`, { force: true });
+  };
+  await pool([...meetsById.values()], 16, async (m) => {
+    const f = `web/data/m/${m.id.slice(2)}.json`;
+    const x = await readJSON(f, null);
+    if (!x || x.alias || !x.ev) return;
+    if (x.ev.some((e) => TRACK.test(e.ti || ""))) return kill(m);
+    const ev = x.ev.filter((e) => !isDivingEvent(e.ti));
+    let ch = ev.length !== x.ev.length;
+    evOut += x.ev.length - ev.length;
+    if (!ev.length) return kill(m);
+    x.ev = ev; m.ev = ev.length;
+    // Fecha: si el documento no la traía, la de su dirección (/documents/2026/11/14/…).
+    const ud = /\/documents\/(20\d\d)\/(\d{1,2})\/(\d{1,2})\//.exec(x.src || m.src || "");
+    if (!x.d && ud) { x.d = m.d = `${ud[1]}-${ud[2].padStart(2, "0")}-${ud[3].padStart(2, "0")}`; x.e = m.e = x.d; ch = true; fixed.date++; }
+    // Fin imposible (antes del inicio o semanas después, p. ej. "2042"): una competición dura como mucho unos días.
+    if (x.d && x.e && (x.e < x.d || Date.parse(x.e) - Date.parse(x.d) > 10 * 864e5)) { x.e = m.e = x.d; ch = true; fixed.end++; }
+    // Nombre que es solo el del archivo ("99-Pub", "FinalResults", "Saturday Finals with Splits"): se nombra por sus equipos.
+    if (BADNAME.test((x.n || "").trim()) && (x.u || []).length) { x.n = m.n = x.u.length <= 3 ? x.u.join(" vs ") : `${x.u.slice(0, 3).join(", ")} +${x.u.length - 3}`; ch = true; fixed.name++; }
+    if (ch) await writeFile(f, JSON.stringify(x));
+  });
+  console.log("limpieza: pruebas de saltos quitadas:", evOut, "· competiciones quitadas (solo saltos o atletismo):", gone, "· arreglos:", JSON.stringify(fixed));
 }
 // Todas las universidades que nadan en cada competición (no solo la que enlazó el PDF): así sale en la ficha de cada
 // equipo participante (p. ej. Drury en el SMU Invite). Equipo de los resultados → universidad con alias-equipos.json.

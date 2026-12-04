@@ -125,15 +125,27 @@ export function parseIndex(html, url) {
         meet.sessions.push(current);
       }
       const name = m[2].trim();
+      if (isDivingEvent(name)) continue;
       current.events.push({ number: +m[1], name, url: href, round: roundOf(name), relay: /relay/i.test(name) });
       pendingDay = false;
     }
   }
+  meet.sessions = meet.sessions.filter((s) => s.events.length || !meet.sessions.some((o) => o.events.length));
   if (!meet.start) {
     const days = meet.sessions.map((s) => parseDate(s.day)).filter(Boolean).sort();
     if (days.length) [meet.start, meet.end] = [days[0], days[days.length - 1]];
   }
   return meet;
+}
+
+// Saltos (diving): no son natación y sus puntuaciones se confundían con tiempos. Fuera de la app y de los datos.
+export function isDivingEvent(name) {
+  return /\bdiv(e|es|ing)\b|springboard|\bplatform\b/i.test(String(name || ""));
+}
+// Competición solo de saltos ("Hornet Diving Invite", "LGR Dive Invitational"): nombre con saltos y sin natación.
+export function isDivingMeet(name) {
+  const n = String(name || "");
+  return /\bdiv(e|ing)\b/i.test(n) && !/\bswim|time trial/i.test(n);
 }
 
 export function uniqueEvents(meet) {
